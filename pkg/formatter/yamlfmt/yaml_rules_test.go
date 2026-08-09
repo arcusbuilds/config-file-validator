@@ -194,3 +194,25 @@ func Test_YAML_NoBlankLineAroundDocumentMarkers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "a: 1\n...\n", string(got))
 }
+
+// Test_YAML_BlankLinesInPlainScalarArePreserved asserts that blank lines inside a
+// multi-line plain scalar survive. YAML folds each one into a newline in the
+// value, so collapsing them would change the parsed data, and prettier leaves
+// them alone. Block and quoted scalars get the same treatment for the same
+// reason — those already work because their tokens are opaque.
+func Test_YAML_BlankLinesInPlainScalarArePreserved(t *testing.T) {
+	t.Parallel()
+	opts := yamlfmt.DefaultOptions()
+
+	for _, src := range []string{
+		"a: foo\n\n\n  bar\n",     // plain scalar continuation
+		"a: \"foo\n\n\n  bar\"\n", // double-quoted
+		"a: 'foo\n\n\n  bar'\n",   // single-quoted
+		"a: |\n  x\n\n\n  y\n",    // literal block
+		"a: >\n  x\n\n\n  y\n",    // folded block
+	} {
+		got, err := yamlfmt.Formatter{}.Format([]byte(src), opts)
+		require.NoError(t, err, "input %q", src)
+		require.Equal(t, src, string(got), "blank lines are scalar content in %q", src)
+	}
+}

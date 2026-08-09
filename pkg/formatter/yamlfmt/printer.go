@@ -1737,11 +1737,22 @@ func splitFlowElements(raw []byte) [][]byte {
 // Document markers take no blank line on either side. Blank lines already written
 // before a marker are trimmed back, and the counter is re-seeded to 1 after it so
 // the marker keeps its own line ending but no blank line may follow.
+// Blank lines inside a multi-line plain scalar are content — YAML folds each one
+// into a newline in the value — so the runs flagged by plainScalarBlankRuns pass
+// through untouched.
 func collapseConsecutiveBlankLines(tokens []Token) []Token {
+	protected := plainScalarBlankRuns(tokens)
 	result := make([]Token, 0, len(tokens))
 	consecutiveNewlines := 2
 
-	for _, tok := range tokens {
+	for i, tok := range tokens {
+		if protected[i] {
+			if tok.Kind == TokNewline {
+				consecutiveNewlines++
+			}
+			result = append(result, tok)
+			continue
+		}
 		switch tok.Kind {
 		case TokDocStart, TokDocEnd:
 			result = dropTrailingBlankLineTokens(result)
@@ -1824,6 +1835,36 @@ func skipBlankLines(tokens []Token, i int) int {
 		}
 	}
 	return i
+}
+
+// plainScalarBlankRuns marks the tokens of every blank-line run that sits inside
+// a multi-line plain scalar. Such a blank line is content: YAML folds it into a
+// newline in the scalar's value, so collapsing it would change the parsed data.
+// A run qualifies when the next content line starts with a TokValue — every other
+// line starts with a key, dash, marker, anchor or comment.
+func plainScalarBlankRuns(tokens []Token) []bool {
+	protected := make([]bool, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i].Kind != TokNewline {
+			continue
+		}
+		j, newlines := i, 0
+		for j < len(tokens) {
+			if tokens[j].Kind == TokNewline {
+				newlines++
+			} else if !isBlankIndent(tokens[j]) {
+				break
+			}
+			j++
+		}
+		if newlines > 1 && j < len(tokens) && tokens[j].Kind == TokValue {
+			for k := i; k < j; k++ {
+				protected[k] = true
+			}
+		}
+		i = j - 1
+	}
+	return protected
 }
 
 // isBlankIndent reports whether tok is an indent token carrying no visible text.
