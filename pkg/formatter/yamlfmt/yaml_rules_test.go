@@ -205,11 +205,14 @@ func Test_YAML_BlankLinesInPlainScalarArePreserved(t *testing.T) {
 	opts := yamlfmt.DefaultOptions()
 
 	for _, src := range []string{
-		"a: foo\n\n\n  bar\n",     // plain scalar continuation
-		"a: \"foo\n\n\n  bar\"\n", // double-quoted
-		"a: 'foo\n\n\n  bar'\n",   // single-quoted
-		"a: |\n  x\n\n\n  y\n",    // literal block
-		"a: >\n  x\n\n\n  y\n",    // folded block
+		"a: foo\n\n\n  bar\n",       // plain scalar continuation
+		"a: \"foo\n\n\n  bar\"\n",   // double-quoted
+		"a: 'foo\n\n\n  bar'\n",     // single-quoted
+		"a: |\n  x\n\n\n  y\n",      // literal block
+		"a: >\n  x\n\n\n  y\n",      // folded block
+		"a: foo\n\n\n  !!str bar\n", // continuation line starting with a tag
+		"a: foo\n\n\n  &anch bar\n", // continuation line starting with an anchor
+		"a: foo\n\n\n  *ref\n",      // continuation line starting with an alias
 	} {
 		got, err := yamlfmt.Formatter{}.Format([]byte(src), opts)
 		require.NoError(t, err, "input %q", src)
@@ -261,5 +264,17 @@ func Test_YAML_BlankLineMaxOneInsideFlowCollection(t *testing.T) {
 		got, err := yamlfmt.Formatter{}.Format([]byte(c.in), opts)
 		require.NoError(t, err, "input %q", c.in)
 		require.Equal(t, c.want, string(got), "guard regression for %q", c.in)
+	}
+
+	// Regression: a byte-level rewrite of a flow interior must not flatten CRLF
+	// terminators to LF. This fires even when nothing is collapsed.
+	crlf := []struct{ in, want string }{
+		{"a: [\r\n  1,\r\n\r\n  2,\r\n]\r\n", "a: [\r\n  1,\r\n\r\n  2,\r\n]\n"},
+		{"a: {\r\n  x: 1,\r\n\r\n\r\n  y: 2,\r\n}\r\n", "a: {\r\n  x: 1,\r\n\r\n  y: 2,\r\n}\n"},
+	}
+	for _, c := range crlf {
+		got, err := yamlfmt.Formatter{}.Format([]byte(c.in), opts)
+		require.NoError(t, err, "input %q", c.in)
+		require.Equal(t, c.want, string(got), "CRLF terminators preserved for %q", c.in)
 	}
 }

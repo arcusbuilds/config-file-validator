@@ -84,6 +84,9 @@ func printFormatted(tokens []Token, opts formatter.Options, src []byte) ([]byte,
 	}
 
 	// Collapse consecutive blank lines to at most 1 (matches prettier).
+	// collapseFlowBlankLines operates on TokFlow.Raw, which collapseConsecutiveBlankLines
+	// treats as opaque (routed through its default case, never inspecting Raw) —
+	// the two passes are order-independent.
 	collapseFlowBlankLines(tokens)
 	tokens = collapseConsecutiveBlankLines(tokens)
 
@@ -1738,6 +1741,7 @@ func splitFlowElements(raw []byte) [][]byte {
 // Document markers take no blank line on either side. Blank lines already written
 // before a marker are trimmed back, and the counter is re-seeded to 1 after it so
 // the marker keeps its own line ending but no blank line may follow.
+//
 // Blank lines inside a multi-line plain scalar are content — YAML folds each one
 // into a newline in the value — so the runs flagged by plainScalarBlankRuns pass
 // through untouched.
@@ -1748,9 +1752,6 @@ func collapseConsecutiveBlankLines(tokens []Token) []Token {
 
 	for i, tok := range tokens {
 		if protected[i] {
-			if tok.Kind == TokNewline {
-				consecutiveNewlines++
-			}
 			result = append(result, tok)
 			continue
 		}
@@ -1868,8 +1869,11 @@ func isClosedFlow(raw []byte) bool {
 
 // collapseFlowBlankLineRuns rewrites raw so no more than 2 consecutive newlines
 // (one blank line) survive between flow entries. Quoted scalars and comments are
-// copied verbatim: a blank line inside them is content, not layout, and copying
-// them wholesale also stops a quote or # inside one from desynchronizing the scan.
+// copied verbatim: a blank line inside them is content, not layout. This does not
+// make the scan immune to desync — an unpaired quote (e.g. `don't` inside an
+// unquoted plain scalar) still throws it off — but a desync only ever falls back
+// to copying the remainder of raw verbatim, so it fails toward preservation
+// rather than corrupting the collection.
 //
 // A run is only collapsed on a structural boundary. Anywhere else it is inside a
 // multi-line plain scalar, where YAML folds each blank line into a newline.
@@ -1918,7 +1922,19 @@ func collapseFlowBlankLineRuns(raw []byte) []byte {
 				keep = 2
 			}
 			afterComment = false
-			out = append(out, bytes.Repeat([]byte("\n"), keep)...)
+			// Copy the first `keep` line terminators verbatim so a CRLF run stays
+			// CRLF. bytes.Repeat would flatten every terminator to a bare \n.
+			for k, n := i, 0; k < j && n < keep; k++ {
+				switch raw[k] {
+				case '\r':
+					if k+1 < j && raw[k+1] == '\n' {
+						out = append(out, '\r')
+					}
+				case '\n':
+					out = append(out, '\n')
+					n++
+				}
+			}
 			out = append(out, raw[lastNL+1:j]...) // indent of the next content line
 			i = j
 		default:
@@ -1958,8 +1974,17 @@ func flowRunIsStructural(out, raw []byte, next int) bool {
 // plainScalarBlankRuns marks the tokens of every blank-line run that sits inside
 // a multi-line plain scalar. Such a blank line is content: YAML folds it into a
 // newline in the scalar's value, so collapsing it would change the parsed data.
-// A run qualifies when the next content line starts with a TokValue — every other
-// line starts with a key, dash, marker, anchor or comment.
+//
+// A run qualifies when the next content line starts with a kind that can only be
+// a plain-scalar continuation — TokValue, TokTag, TokAnchor or TokAlias, per
+// isPlainContinuation. TokDash and TokFlow continuations are knowingly left
+// unprotected: see isPlainContinuation for why.
+//
+// One side effect of using TokValue as a signal: a `? explicit-key` line also
+// tokenizes as a line-initial TokValue, so a blank run before one gets protected
+// too even though it isn't scalar content. That slightly under-collapses that
+// rare construct — deliberate, and it fails toward preservation rather than data
+// loss.
 func plainScalarBlankRuns(tokens []Token) []bool {
 	protected := make([]bool, len(tokens))
 	for i := 0; i < len(tokens); i++ {
@@ -1975,7 +2000,7 @@ func plainScalarBlankRuns(tokens []Token) []bool {
 			}
 			j++
 		}
-		if newlines > 1 && j < len(tokens) && tokens[j].Kind == TokValue {
+		if newlines > 1 && j < len(tokens) && isPlainContinuation(tokens[j].Kind) {
 			for k := i; k < j; k++ {
 				protected[k] = true
 			}
@@ -1983,6 +2008,22 @@ func plainScalarBlankRuns(tokens []Token) []bool {
 		i = j - 1
 	}
 	return protected
+}
+
+// isPlainContinuation reports whether a line starting with kind can only be the
+// continuation of a multi-line plain scalar. The document already parsed, so at
+// continuation position a tag, anchor or alias is part of the folded scalar's
+// text rather than a new node.
+//
+// TokDash and TokFlow are deliberately excluded. A run before a "- item" line is
+// the ordinary blank line between sequence entries, which must still collapse —
+// protecting it would regress the very behaviour this pass exists to provide.
+func isPlainContinuation(kind TokenKind) bool {
+	switch kind {
+	case TokValue, TokTag, TokAnchor, TokAlias:
+		return true
+	}
+	return false
 }
 
 // isBlankIndent reports whether tok is an indent token carrying no visible text.
