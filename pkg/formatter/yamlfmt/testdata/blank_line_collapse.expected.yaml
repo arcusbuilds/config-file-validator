@@ -5,3 +5,15 @@ second: value
 third: value
 
 fourth: value
+
+flow_entries: [
+  1,
+
+  2,
+]
+
+plain_continuation: foo
+
+
+  bar
+...
