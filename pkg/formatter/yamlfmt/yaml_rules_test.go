@@ -247,4 +247,19 @@ func Test_YAML_BlankLineMaxOneInsideFlowCollection(t *testing.T) {
 		require.NoError(t, err, "input %q", src)
 		require.Equal(t, src, string(got), "blank lines are scalar content in %q", src)
 	}
+
+	// Regression: inputs that a differential fuzzer found breaking earlier
+	// drafts of the two structural guards.
+	guards := []struct{ in, want string }{
+		// isClosedFlow: an unterminated { that yaml.v3 reads as part of a
+		// multi-line plain scalar, not as a flow mapping.
+		{"A: 0\n {\n\n\n 0", "A: 0\n {\n\n\n 0\n"},
+		// comment boundary: 00# is a plain scalar, not a comment.
+		{"[00#\n\n\n0]", "[00#\n\n\n0]\n"},
+	}
+	for _, c := range guards {
+		got, err := yamlfmt.Formatter{}.Format([]byte(c.in), opts)
+		require.NoError(t, err, "input %q", c.in)
+		require.Equal(t, c.want, string(got), "guard regression for %q", c.in)
+	}
 }
