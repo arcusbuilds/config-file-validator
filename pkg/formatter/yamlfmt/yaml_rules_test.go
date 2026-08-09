@@ -216,3 +216,35 @@ func Test_YAML_BlankLinesInPlainScalarArePreserved(t *testing.T) {
 		require.Equal(t, src, string(got), "blank lines are scalar content in %q", src)
 	}
 }
+
+// Test_YAML_BlankLineMaxOneInsideFlowCollection asserts that blank-line runs
+// between entries of a multi-line flow collection collapse to one, and that runs
+// inside a multi-line plain scalar within a flow are left alone — YAML folds
+// those into newlines in the value.
+func Test_YAML_BlankLineMaxOneInsideFlowCollection(t *testing.T) {
+	t.Parallel()
+	opts := yamlfmt.DefaultOptions()
+
+	collapsed := []struct{ in, want string }{
+		{"a: [\n  1,\n\n\n  2,\n]\n", "a: [\n  1,\n\n  2,\n]\n"},
+		{"a: {\n  x: 1,\n\n\n  y: 2,\n}\n", "a: {\n  x: 1,\n\n  y: 2,\n}\n"},
+		{"a: [\n  [1,\n\n\n  2],\n]\n", "a: [\n  [1,\n\n  2],\n]\n"},
+		{"a: [\n  x, # note\n\n\n  y,\n]\n", "a: [\n  x, # note\n\n  y,\n]\n"},
+	}
+	for _, c := range collapsed {
+		got, err := yamlfmt.Formatter{}.Format([]byte(c.in), opts)
+		require.NoError(t, err, "input %q", c.in)
+		require.Equal(t, c.want, string(got), "flow blank lines collapse in %q", c.in)
+	}
+
+	preserved := []string{
+		"a: [\n  foo\n\n\n  bar,\n]\n", // plain scalar spanning lines
+		"a: [foo\n\n\n  bar]\n",
+		"a: [\"foo\n\n\n  bar\"]\n", // quoted scalar spanning lines
+	}
+	for _, src := range preserved {
+		got, err := yamlfmt.Formatter{}.Format([]byte(src), opts)
+		require.NoError(t, err, "input %q", src)
+		require.Equal(t, src, string(got), "blank lines are scalar content in %q", src)
+	}
+}

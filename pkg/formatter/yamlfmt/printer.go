@@ -84,6 +84,7 @@ func printFormatted(tokens []Token, opts formatter.Options, src []byte) ([]byte,
 	}
 
 	// Collapse consecutive blank lines to at most 1 (matches prettier).
+	collapseFlowBlankLines(tokens)
 	tokens = collapseConsecutiveBlankLines(tokens)
 
 	// Strip blank lines between a mapping key's colon and its first value.
@@ -1835,6 +1836,123 @@ func skipBlankLines(tokens []Token, i int) int {
 		}
 	}
 	return i
+}
+
+// collapseFlowBlankLines collapses blank-line runs inside multi-line flow
+// collections. TokFlow is opaque to the token-level pass, so its interior needs
+// its own scan.
+func collapseFlowBlankLines(tokens []Token) {
+	for i := range tokens {
+		if tokens[i].Kind == TokFlow && isClosedFlow(tokens[i].Raw) {
+			tokens[i].Raw = collapseFlowBlankLineRuns(tokens[i].Raw)
+		}
+	}
+}
+
+// isClosedFlow reports whether raw is a complete flow collection. The tokenizer
+// also emits TokFlow for an unterminated { or [ that the YAML parser really reads
+// as part of a multi-line plain scalar; rewriting those would change the data.
+func isClosedFlow(raw []byte) bool {
+	trimmed := bytes.TrimRight(raw, " \t\r\n")
+	if len(trimmed) < 2 {
+		return false
+	}
+	switch trimmed[0] {
+	case '[':
+		return trimmed[len(trimmed)-1] == ']'
+	case '{':
+		return trimmed[len(trimmed)-1] == '}'
+	}
+	return false
+}
+
+// collapseFlowBlankLineRuns rewrites raw so no more than 2 consecutive newlines
+// (one blank line) survive between flow entries. Quoted scalars and comments are
+// copied verbatim: a blank line inside them is content, not layout, and copying
+// them wholesale also stops a quote or # inside one from desynchronizing the scan.
+//
+// A run is only collapsed on a structural boundary. Anywhere else it is inside a
+// multi-line plain scalar, where YAML folds each blank line into a newline.
+func collapseFlowBlankLineRuns(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	// A comment terminates whatever scalar preceded it, so a run that follows one
+	// is always layout — the byte-level boundary check cannot see that.
+	afterComment := false
+	for i := 0; i < len(raw); {
+		switch {
+		case raw[i] == '"' || raw[i] == '\'':
+			afterComment = false
+			scan := &tokenizer{src: raw, pos: i}
+			if raw[i] == '"' {
+				scan.skipDoubleQuoted()
+			} else {
+				scan.skipSingleQuoted()
+			}
+			out = append(out, raw[i:scan.pos]...)
+			i = scan.pos
+		case raw[i] == '#' && (i == 0 || isFlowSpace(raw[i-1])):
+			// Only a # at line start or after whitespace opens a comment.
+			// Elsewhere it is an ordinary character in a plain scalar (a#b).
+			afterComment = true
+			start := i
+			for i < len(raw) && raw[i] != '\n' {
+				i++
+			}
+			out = append(out, raw[start:i]...)
+		case raw[i] == '\n':
+			newlines, lastNL, j := 0, i, i
+		run:
+			for j < len(raw) {
+				switch raw[j] {
+				case '\n':
+					newlines++
+					lastNL = j
+				case ' ', '\t', '\r':
+				default:
+					break run
+				}
+				j++
+			}
+			keep := newlines
+			if newlines > 2 && (afterComment || flowRunIsStructural(out, raw, j)) {
+				keep = 2
+			}
+			afterComment = false
+			out = append(out, bytes.Repeat([]byte("\n"), keep)...)
+			out = append(out, raw[lastNL+1:j]...) // indent of the next content line
+			i = j
+		default:
+			afterComment = false
+			out = append(out, raw[i])
+			i++
+		}
+	}
+	return out
+}
+
+// isFlowSpace reports whether b is whitespace that can precede a comment marker.
+func isFlowSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// flowRunIsStructural reports whether a blank-line run lies between flow entries
+// rather than inside a multi-line plain scalar. out holds everything emitted
+// before the run; next indexes the first byte after it.
+func flowRunIsStructural(out, raw []byte, next int) bool {
+	if prev := bytes.TrimRight(out, " \t\r\n"); len(prev) > 0 {
+		switch prev[len(prev)-1] {
+		case ',', '[', '{', ':':
+			return true
+		}
+	}
+	if next >= len(raw) {
+		return false
+	}
+	switch raw[next] {
+	case ',', ']', '}':
+		return true
+	}
+	return false
 }
 
 // plainScalarBlankRuns marks the tokens of every blank-line run that sits inside
