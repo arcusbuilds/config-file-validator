@@ -158,3 +158,39 @@ func Test_YAML_QuoteSingleWhenConfigured(t *testing.T) {
 	require.Contains(t, out, "'value'", "QuoteSingle must convert double to single quotes")
 	require.NotContains(t, out, "\"value\"", "QuoteSingle must not retain double quotes")
 }
+
+// Test_YAML_NoBlankLineAtDocumentStart asserts that blank lines before the first
+// content line are dropped entirely — a formatted file never opens with an empty
+// line. There is no preceding content for a leading newline to terminate, so
+// every one of them is a blank line.
+func Test_YAML_NoBlankLineAtDocumentStart(t *testing.T) {
+	t.Parallel()
+
+	got, err := yamlfmt.Formatter{}.Format([]byte("\n\n\nfirst: 1\n"), yamlfmt.DefaultOptions())
+	require.NoError(t, err)
+	require.Equal(t, "first: 1\n", string(got))
+
+	// A single leading blank line is equally unwanted.
+	got, err = yamlfmt.Formatter{}.Format([]byte("\nfirst: 1\n"), yamlfmt.DefaultOptions())
+	require.NoError(t, err)
+	require.Equal(t, "first: 1\n", string(got))
+}
+
+// Test_YAML_NoBlankLineAroundDocumentMarkers asserts that --- and ... sit flush
+// against neighbouring content on both sides, matching prettier.
+func Test_YAML_NoBlankLineAroundDocumentMarkers(t *testing.T) {
+	t.Parallel()
+	opts := yamlfmt.DefaultOptions()
+
+	got, err := yamlfmt.Formatter{}.Format([]byte("---\n\n\nfirst: 1\n"), opts)
+	require.NoError(t, err)
+	require.Equal(t, "---\nfirst: 1\n", string(got))
+
+	got, err = yamlfmt.Formatter{}.Format([]byte("a: 1\n\n\n---\nb: 2\n"), opts)
+	require.NoError(t, err)
+	require.Equal(t, "a: 1\n---\nb: 2\n", string(got))
+
+	got, err = yamlfmt.Formatter{}.Format([]byte("a: 1\n\n\n...\n"), opts)
+	require.NoError(t, err)
+	require.Equal(t, "a: 1\n...\n", string(got))
+}

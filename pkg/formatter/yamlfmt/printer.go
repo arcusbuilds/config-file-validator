@@ -1728,12 +1728,25 @@ func splitFlowElements(raw []byte) [][]byte {
 // keeping at most 1 consecutive blank line between content. This matches prettier's
 // behavior. Block scalar content is unaffected because it's inside TokBlockScalar
 // tokens (opaque).
+//
+// The counter is seeded at 2 because the first newline of a run normally ends the
+// preceding content line rather than forming a blank line. At the start of a
+// document there is no preceding content line, so every leading newline is a blank
+// line and all of them are dropped.
+//
+// Document markers take no blank line on either side. Blank lines already written
+// before a marker are trimmed back, and the counter is re-seeded to 1 after it so
+// the marker keeps its own line ending but no blank line may follow.
 func collapseConsecutiveBlankLines(tokens []Token) []Token {
 	result := make([]Token, 0, len(tokens))
-	consecutiveNewlines := 0
+	consecutiveNewlines := 2
 
 	for _, tok := range tokens {
 		switch tok.Kind {
+		case TokDocStart, TokDocEnd:
+			result = dropTrailingBlankLineTokens(result)
+			result = append(result, tok)
+			consecutiveNewlines = 1
 		case TokNewline:
 			consecutiveNewlines++
 			if consecutiveNewlines <= 2 {
@@ -1811,6 +1824,32 @@ func skipBlankLines(tokens []Token, i int) int {
 		}
 	}
 	return i
+}
+
+// isBlankIndent reports whether tok is an indent token carrying no visible text.
+func isBlankIndent(tok Token) bool {
+	return tok.Kind == TokIndent && len(bytes.TrimSpace(tok.Raw)) == 0
+}
+
+// dropTrailingBlankLineTokens removes blank lines from the tail of result,
+// leaving at most the single newline that ends the preceding content line.
+// Used before a document marker, which prettier writes flush against its
+// neighbours.
+func dropTrailingBlankLineTokens(result []Token) []Token {
+	i := len(result)
+	for i > 0 && (result[i-1].Kind == TokNewline || isBlankIndent(result[i-1])) {
+		i--
+	}
+	if i == len(result) || i == 0 {
+		return result[:i]
+	}
+	// Keep the first newline of the run so the preceding content line still ends.
+	for j := i; j < len(result); j++ {
+		if result[j].Kind == TokNewline {
+			return append(result[:i], result[j])
+		}
+	}
+	return result[:i]
 }
 
 // countTrailingNewlines counts how many newlines are at the end of a byte slice.
