@@ -84,6 +84,10 @@ func printFormatted(tokens []Token, opts formatter.Options, src []byte) ([]byte,
 	}
 
 	// Collapse consecutive blank lines to at most 1 (matches prettier).
+	// collapseFlowBlankLines operates on TokFlow.Raw, which collapseConsecutiveBlankLines
+	// treats as opaque (routed through its default case, never inspecting Raw) —
+	// the two passes are order-independent.
+	collapseFlowBlankLines(tokens)
 	tokens = collapseConsecutiveBlankLines(tokens)
 
 	// Strip blank lines between a mapping key's colon and its first value.
@@ -1724,16 +1728,34 @@ func splitFlowElements(raw []byte) [][]byte {
 	return elements
 }
 
-// collapseConsecutiveBlankLines removes excess blank lines from the token stream,
-// keeping at most 1 consecutive blank line between content. This matches prettier's
-// behavior. Block scalar content is unaffected because it's inside TokBlockScalar
-// tokens (opaque).
+// collapseConsecutiveBlankLines keeps at most 1 blank line between structural
+// lines, matching prettier. Blank lines inside a scalar are content and pass
+// through untouched however many there are: block and quoted scalars are opaque
+// tokens already, and plainScalarBlankRuns flags the plain-scalar case.
+//
+// The counter is seeded at 2 because the first newline of a run normally ends the
+// preceding content line rather than forming a blank line. At the start of a
+// document there is no preceding content line, so every leading newline is a blank
+// line and all of them are dropped.
+//
+// Document markers take no blank line on either side. Blank lines already written
+// before a marker are trimmed back, and the counter is re-seeded to 1 after it so
+// the marker keeps its own line ending but no blank line may follow.
 func collapseConsecutiveBlankLines(tokens []Token) []Token {
+	protected := plainScalarBlankRuns(tokens)
 	result := make([]Token, 0, len(tokens))
-	consecutiveNewlines := 0
+	consecutiveNewlines := 2
 
-	for _, tok := range tokens {
+	for i, tok := range tokens {
+		if protected[i] {
+			result = append(result, tok)
+			continue
+		}
 		switch tok.Kind {
+		case TokDocStart, TokDocEnd:
+			result = dropTrailingBlankLineTokens(result)
+			result = append(result, tok)
+			consecutiveNewlines = 1
 		case TokNewline:
 			consecutiveNewlines++
 			if consecutiveNewlines <= 2 {
@@ -1811,6 +1833,201 @@ func skipBlankLines(tokens []Token, i int) int {
 		}
 	}
 	return i
+}
+
+// collapseFlowBlankLines collapses blank-line runs inside multi-line flow
+// collections. TokFlow is opaque to the token-level pass, so its interior needs
+// its own scan.
+func collapseFlowBlankLines(tokens []Token) {
+	for i := range tokens {
+		if tokens[i].Kind == TokFlow && isClosedFlow(tokens[i].Raw) {
+			tokens[i].Raw = collapseFlowBlankLineRuns(tokens[i].Raw)
+		}
+	}
+}
+
+// isClosedFlow reports whether raw is a complete flow collection. The tokenizer
+// also emits TokFlow for an unterminated { or [ that the YAML parser really reads
+// as part of a multi-line plain scalar; rewriting those would change the data.
+func isClosedFlow(raw []byte) bool {
+	trimmed := bytes.TrimRight(raw, " \t\r\n")
+	if len(trimmed) < 2 {
+		return false
+	}
+	switch trimmed[0] {
+	case '[':
+		return trimmed[len(trimmed)-1] == ']'
+	case '{':
+		return trimmed[len(trimmed)-1] == '}'
+	}
+	return false
+}
+
+// collapseFlowBlankLineRuns rewrites raw so no more than 2 consecutive newlines
+// (one blank line) survive between flow entries. Quoted scalars and comments are
+// copied verbatim: a blank line inside them is content, not layout. This does not
+// make the scan immune to desync — an unpaired quote (e.g. `don't` inside an
+// unquoted plain scalar) still throws it off — but a desync only ever falls back
+// to copying the remainder of raw verbatim, so it fails toward preservation
+// rather than corrupting the collection.
+//
+// A run is only collapsed on a structural boundary. Anywhere else it is inside a
+// multi-line plain scalar, where YAML folds each blank line into a newline.
+func collapseFlowBlankLineRuns(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	// A comment terminates whatever scalar preceded it, so a run that follows one
+	// is always layout — the byte-level boundary check cannot see that.
+	afterComment := false
+	for i := 0; i < len(raw); {
+		switch {
+		case raw[i] == '"' || raw[i] == '\'':
+			afterComment = false
+			end := findDoubleQuoteEnd(raw, i)
+			if raw[i] == '\'' {
+				end = findSingleQuoteEnd(raw, i)
+			}
+			if end < 0 {
+				end = len(raw) - 1 // unterminated: copy the remainder verbatim
+			}
+			out = append(out, raw[i:end+1]...)
+			i = end + 1
+		case raw[i] == '#' && (i == 0 || isFlowSpace(raw[i-1])):
+			// Only a # at line start or after whitespace opens a comment.
+			// Elsewhere it is an ordinary character in a plain scalar (a#b).
+			afterComment = true
+			start := i
+			for i < len(raw) && raw[i] != '\n' {
+				i++
+			}
+			out = append(out, raw[start:i]...)
+		case raw[i] == '\n':
+			j, newlines, lastNL := i, 0, i
+			for ; j < len(raw); j++ {
+				if raw[j] == '\n' {
+					newlines++
+					lastNL = j
+				} else if raw[j] != ' ' && raw[j] != '\t' && raw[j] != '\r' {
+					break
+				}
+			}
+			keep := newlines
+			if newlines > 2 && (afterComment || flowRunIsStructural(out, raw, j)) {
+				keep = 2
+			}
+			out = copyLineTerminators(out, raw[i:j], keep)
+			out = append(out, raw[lastNL+1:j]...) // indent of the next content line
+			i, afterComment = j, false
+		default:
+			afterComment = false
+			out = append(out, raw[i])
+			i++
+		}
+	}
+	return out
+}
+
+// copyLineTerminators appends the first keep line terminators of run to out.
+// They are copied verbatim so a CRLF run stays CRLF; bytes.Repeat would flatten
+// every terminator to a bare \n. A lone CR is not a terminator here — the
+// tokenizer does not accept CR-only input either.
+func copyLineTerminators(out, run []byte, keep int) []byte {
+	for k, n := 0, 0; k < len(run) && n < keep; k++ {
+		if run[k] == '\r' && k+1 < len(run) && run[k+1] == '\n' {
+			out = append(out, '\r')
+		} else if run[k] == '\n' {
+			out = append(out, '\n')
+			n++
+		}
+	}
+	return out
+}
+
+// isFlowSpace reports whether b is whitespace that can precede a comment marker.
+func isFlowSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// flowRunIsStructural reports whether a blank-line run lies between flow entries
+// rather than inside a multi-line plain scalar. out holds everything emitted
+// before the run; next indexes the first byte after it.
+func flowRunIsStructural(out, raw []byte, next int) bool {
+	if prev := bytes.TrimRight(out, " \t\r\n"); len(prev) > 0 {
+		switch prev[len(prev)-1] {
+		case ',', '[', '{', ':':
+			return true
+		}
+	}
+	if next >= len(raw) {
+		return false
+	}
+	switch raw[next] {
+	case ',', ']', '}':
+		return true
+	}
+	return false
+}
+
+// plainScalarBlankRuns marks the tokens of every blank-line run that sits inside
+// a multi-line plain scalar. Such a blank line is content: YAML folds it into a
+// newline in the scalar's value, so collapsing it would change the parsed data.
+//
+// The run's next content line decides. annotate already set Structural on that
+// line's TokIndent from the yaml.v3 node tree, which is exactly the question
+// being asked — a non-structural line is a continuation of the scalar above,
+// whatever it happens to start with.
+func plainScalarBlankRuns(tokens []Token) []bool {
+	protected := make([]bool, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i].Kind != TokNewline {
+			continue
+		}
+		j, newlines := i, 0
+		for j < len(tokens) {
+			if tokens[j].Kind == TokNewline {
+				newlines++
+			} else if !isBlankIndent(tokens[j]) {
+				break
+			}
+			j++
+		}
+		// The last token of the run is the next content line's indent; a
+		// continuation is always indented, so j-1 == i rules one out.
+		indent := j - 1
+		if newlines > 1 && j < len(tokens) && indent > i &&
+			tokens[indent].Kind == TokIndent && !tokens[indent].Structural {
+			for k := i; k < j; k++ {
+				protected[k] = true
+			}
+		}
+		i = j - 1
+	}
+	return protected
+}
+
+// isBlankIndent reports whether tok is an indent token carrying no visible text.
+func isBlankIndent(tok Token) bool {
+	return tok.Kind == TokIndent && len(bytes.TrimSpace(tok.Raw)) == 0
+}
+
+// dropTrailingBlankLineTokens removes blank lines from the tail of result,
+// leaving at most the single newline that ends the preceding content line.
+// Used before a document marker, which prettier writes flush against its
+// neighbours.
+func dropTrailingBlankLineTokens(result []Token) []Token {
+	i := len(result)
+	for i > 0 && (result[i-1].Kind == TokNewline || isBlankIndent(result[i-1])) {
+		i--
+	}
+	if i == len(result) || i == 0 {
+		return result[:i]
+	}
+	// Keep the first newline of the run so the preceding content line still ends.
+	for j := i; j < len(result); j++ {
+		if result[j].Kind == TokNewline {
+			return append(result[:i], result[j])
+		}
+	}
+	return result[:i]
 }
 
 // countTrailingNewlines counts how many newlines are at the end of a byte slice.

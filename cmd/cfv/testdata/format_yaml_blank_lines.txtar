@@ -1,0 +1,31 @@
+exec cfv format --fix --no-config blanks.yaml
+stdout 'blanks.yaml'
+
+exec cfv check --no-schema --no-config blanks.yaml
+stdout 'blanks.yaml'
+
+exec cfv format --no-config blanks.yaml
+! stdout '~'
+
+exec cfv format --no-config scalar.yaml
+! stdout '~'
+
+-- blanks.yaml --
+
+
+first: 1
+
+
+
+second: 2
+items: [
+  1,
+
+
+  2,
+]
+-- scalar.yaml --
+note: line one
+
+
+  line two
